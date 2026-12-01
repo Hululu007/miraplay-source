@@ -1,12 +1,11 @@
-import axios from 'axios';
-import * as cheerio from 'cheerio';
-import { savedSession } from '../../settings/credentials.js';
 import { registerHlsProxy } from './hls-proxy.js';
 import { registerChengguodjDownloads } from './chengguodj-download.js';
+import { CHENGGUODJ_ORIGIN, chengguodjPageOrigin, fetchChengguodjPage as fetchPage } from './chengguodj-site.js';
 
-const BASE = 'https://chengguodj.com';
+const BASE = CHENGGUODJ_ORIGIN;
 const PLAY_HEADERS = { Referer: `${BASE}/`, 'User-Agent': 'Mozilla/5.0' };
-const EPISODE_ID = /^dj-[a-zA-Z0-9-]+\/\d+$/;
+const DRAMA_ID = /^(?:dj|web)-[a-zA-Z0-9-]+$/;
+const EPISODE_ID = /^(?:dj|web)-[a-zA-Z0-9-]+\/\d+$/;
 const CHANNELS = [
     ['recommend', '推荐'],
     ['yuanchuang', '原创'],
@@ -17,33 +16,20 @@ const CHANNELS = [
     ['browse', '分类'],
 ];
 
-async function fetchPage(path) {
-    const url = new URL(path, BASE).href;
-    const session = await savedSession();
-    const response = await axios.get(url, {
-        timeout: 15000,
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
-            Referer: BASE + '/',
-            Accept: 'text/html,application/xhtml+xml',
-            ...(session?.token ? { Authorization: `Bearer ${session.token}` } : {}),
-        },
-    });
-    return cheerio.load(response.data);
-}
-
-function absolute(url) {
+function absolute(url, origin) {
     if (!url || url.startsWith('data:')) return '';
-    return new URL(url, BASE).href;
+    const parsed = new URL(url, origin);
+    if (parsed.origin === BASE) return new URL(parsed.pathname + parsed.search, origin).href;
+    return parsed.href;
 }
 
-function imageUrl(url) {
-    const full = absolute(url);
+function imageUrl(url, origin) {
+    const full = absolute(url, origin);
     if (!full) return '';
-    if (full.startsWith(`${BASE}/_img/`)) return full;
+    if (full.startsWith(`${origin}/_img/`)) return full;
     const extension = new URL(full).pathname.match(/\.(jpe?g|png|webp|gif|avif)$/i)?.[1] || 'jpeg';
     const encoded = Buffer.from(full).toString('base64url');
-    return `${BASE}/_img/${encoded}.${extension}`;
+    return `${origin}/_img/${encoded}.${extension}`;
 }
 
 function nuxtData($) {
@@ -53,6 +39,7 @@ function nuxtData($) {
 }
 
 function cards($) {
+    const origin = chengguodjPageOrigin($);
     const seen = new Set();
     const list = [];
     const data = nuxtData($);
@@ -64,7 +51,7 @@ function cards($) {
         if (typeof slug === 'string' && cover) {
             const source = typeof cover === 'string' ? cover :
                 typeof cover.url === 'number' ? data[cover.url] : '';
-            covers.set(slug, imageUrl(source));
+            covers.set(slug, imageUrl(source, origin));
         }
     }
     $('article[data-xpch="card-drama"]').each((_i, node) => {
@@ -75,7 +62,7 @@ function cards($) {
         seen.add(slug);
         const img = card.find('img[alt]').first();
         const name = img.attr('alt') || card.find('div.truncate').first().text().trim();
-        const cover = covers.get(slug) || imageUrl(img.attr('src') || img.attr('data-src'));
+        const cover = covers.get(slug) || imageUrl(img.attr('src') || img.attr('data-src'), origin);
         const mark = card.find('.ph-cover span').last().text().trim();
         list.push({ vod_id: slug, vod_name: name, vod_pic: cover, vod_remarks: mark });
     });
@@ -108,7 +95,12 @@ async function category(inReq) {
     if (!CHANNELS.some(([key]) => key === id)) return { page: 1, pagecount: 1, list: [] };
     const page = Math.max(1, Number(inReq.body?.page) || 1);
     const path = id === 'recommend' ? '/' : id === 'browse' ? '/browse' : `/${id}`;
-    const $ = await fetchPage(page === 1 || path === '/' ? path : `${path}/page-${page}`);
+    let $;
+    try { $ = await fetchPage(page === 1 || path === '/' ? path : `${path}/page-${page}`); }
+    catch (error) {
+        if (page > 1 && error.response?.status === 404) return { page, pagecount: page - 1, list: [] };
+        throw error;
+    }
     return { page, pagecount: id === 'recommend' ? 1 : pageCount($, page), list: cards($) };
 }
 
@@ -121,13 +113,14 @@ function dramaFromNuxt(data, slug) {
 async function detail(inReq, directPlayback) {
     const raw = Array.isArray(inReq.body?.id) ? inReq.body.id[0] : inReq.body?.id;
     const slug = String(raw || '');
-    if (!/^dj-[a-zA-Z0-9-]+$/.test(slug)) return { list: [] };
+    if (!DRAMA_ID.test(slug)) return { list: [] };
     const $ = await fetchPage(`/drama/${slug}`);
+    const origin = chengguodjPageOrigin($);
     const data = nuxtData($);
     const drama = dramaFromNuxt(data, slug);
     const coverObject = drama && data[drama.cover];
-    const cover = typeof coverObject === 'string' ? imageUrl(coverObject) :
-        coverObject && typeof coverObject.url === 'number' ? imageUrl(data[coverObject.url]) : '';
+    const cover = typeof coverObject === 'string' ? imageUrl(coverObject, origin) :
+        coverObject && typeof coverObject.url === 'number' ? imageUrl(data[coverObject.url], origin) : '';
     const episodes = [];
     $(`[data-xpch="episode-grid"] a[href^="/play/${slug}/"]`).each((_i, a) => {
         const href = $(a).attr('href') || '';
